@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { requireAdminAuth } from "../auth/index.js";
 import { telegramKeyboardDB, telegramWebAppDB } from "../../lib/db/database.js";
 import { getBaleDispatcher } from "../../lib/outbox/BaleDispatcher.js";
 import { secureEquals } from "../auth/index.js";
@@ -6,6 +7,10 @@ import { getBaleWebhookSecret } from "../config.js";
 import { adminIntegrationState } from "./state.js";
 
 export const adminRouter = Router();
+
+// Auth travels with the router: every route below requires admin auth even if
+// the router is mounted without the "/api/admin" prefix guard (#71).
+adminRouter.use("/api/admin", requireAdminAuth);
 
 // Integration Hub State (Manager Studio & Isolation)
 adminRouter.get("/api/admin/integrations", (req, res) => {
@@ -54,6 +59,24 @@ adminRouter.get("/api/admin/bale/health", async (req, res) => {
   }
 });
 
+/**
+ * SSRF guard for webhook targets: only public https hosts are allowed (#73).
+ */
+function isPublicHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return false;
+  }
+  if (host === "::1" || host === "::ffff:127.0.0.1") return false;
+  if (/^127\./.test(host) || /^0\./.test(host)) return false;
+  if (/^10\./.test(host) || /^192\.168\./.test(host)) return false;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+  if (/^(fc|fd)[0-9a-f]{0,2}:/.test(host)) return false; // fc00::/7 unique-local
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return false; // fe80::/10 link-local
+  return true;
+}
+
 // POST Set Bale Webhook URL
 adminRouter.post("/api/admin/bale/set-webhook", async (req, res) => {
   try {
@@ -85,6 +108,18 @@ adminRouter.post("/api/admin/bale/set-webhook", async (req, res) => {
     const bale = getBaleDispatcher();
     if (!bale) {
       return res.status(400).json({ error: "BALE_BOT_TOKEN is not configured." });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      return res.status(400).json({ error: "webhookUrl must be a valid absolute URL." });
+    }
+    if (parsed.protocol !== "https:") {
+      return res.status(400).json({ error: "webhookUrl must use https." });
+    }
+    if (!isPublicHost(parsed.hostname)) {
+      return res.status(400).json({ error: "webhookUrl must point to a public host." });
     }
 
     const success = await bale.setWebhook(targetUrl, configuredSecret);
